@@ -2,10 +2,10 @@ import tuyaService from '../services/tuyaService.js';
 import telemetryService from '../services/telemetryService.js';
 import { emitDeviceUpdate, emitDevicesSnapshot, emitTuyaError } from '../sockets/socketManager.js';
 
-export async function listDevices(req, res, next) {
+export async function listDevices(_req, res, next) {
   try {
-    const forceRefresh = req.query.refresh === 'true';
-    const devices = await tuyaService.getDevices(forceRefresh);
+    // Sirve siempre desde caché en memoria / MySQL (sin disparar llamadas REST a Tuya)
+    const devices = await tuyaService.getDevices(false);
     res.json({
       ok: true,
       count: devices.length,
@@ -35,8 +35,8 @@ export async function syncDevices(_req, res, next) {
 
 export async function getDevice(req, res, next) {
   try {
-    const forceRefresh = req.query.refresh === 'true';
-    const device = await tuyaService.getDeviceById(req.params.id, forceRefresh);
+    // Sirve desde caché en memoria / MySQL sin disparar REST a Tuya
+    const device = await tuyaService.getDeviceById(req.params.id, false);
     if (!device) {
       return res.status(404).json({ ok: false, error: 'Dispositivo no encontrado' });
     }

@@ -1,5 +1,6 @@
 import { testConnection } from '../config/db.js';
 import tuyaService from '../services/tuyaService.js';
+import tuyaPulsarService from '../services/tuyaPulsarService.js';
 import mysaService from '../services/mysaService.js';
 import weatherService from '../services/weatherService.js';
 import { getConnectedClientsCount } from '../sockets/socketManager.js';
@@ -35,7 +36,14 @@ export async function getHealth(_req, res) {
     uptimeSeconds: Math.floor(process.uptime()),
     timestamp: new Date().toISOString(),
     database: db,
-    tuya,
+    tuya: {
+      ...tuya,
+      pulsar: tuyaPulsarService.getStatus(),
+      fallbackPolling: {
+        enabled: env.tuya.fallbackPollingEnabled,
+        intervalMinutes: env.tuya.fallbackPollingMinutes,
+      },
+    },
     mysa: mysaService.getMysaStatus(),
     weather,
     realtime: {

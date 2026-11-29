@@ -38,6 +38,10 @@ export function isTuyaConfigured() {
   return Boolean(cachedTuyaCreds.baseUrl && cachedTuyaCreds.accessKey && cachedTuyaCreds.secretKey);
 }
 
+export function getActiveCredentials() {
+  return { ...cachedTuyaCreds };
+}
+
 export async function loadTuyaCredentials() {
   try {
     const rows = await query(
@@ -652,13 +656,11 @@ export async function syncDevices() {
 }
 
 /**
- * Devuelve todos los dispositivos desde caché (o DB/Tuya si la caché está vacía o expirada).
+ * Devuelve todos los dispositivos desde caché en memoria (o MySQL si la caché está vacía).
+ * NUNCA dispara llamadas REST a Tuya automáticamente; solo si forceRefresh === true (sync manual/inicial).
  */
 export async function getDevices(forceRefresh = false) {
-  const ttlMs = env.polling.intervalSeconds * 1000;
-  const cacheExpired = Date.now() - lastSyncAt > ttlMs;
-
-  if (forceRefresh || (deviceCache.size === 0 && cacheExpired)) {
+  if (forceRefresh) {
     if (isTuyaConfigured()) {
       const result = await syncDevices();
       return result.devices;
@@ -671,6 +673,79 @@ export async function getDevices(forceRefresh = false) {
   }
 
   return Array.from(deviceCache.values());
+}
+
+/**
+ * Aplica en memoria y MySQL un parche de estados recibido en tiempo real desde Tuya Pulsar (statusReport/dataReport).
+ */
+export async function applyRealtimeStatusPatch(deviceId, statusList) {
+  if (!deviceId || !Array.isArray(statusList) || statusList.length === 0) return null;
+
+  let device = deviceCache.get(deviceId);
+  if (!device) {
+    device = await getDeviceById(deviceId, false);
+  }
+  if (!device) return null;
+
+  const updatedStatus = { ...(device.status || {}) };
+  const changedCommands = [];
+
+  for (const item of statusList) {
+    const code = item?.code;
+    if (!code || item.value === undefined) continue;
+    if (updatedStatus[code] !== item.value) {
+      changedCommands.push({ code, value: item.value });
+    }
+    updatedStatus[code] = item.value;
+  }
+
+  device.status = updatedStatus;
+  device.isOnline = true;
+  device.lastOnlineAt = new Date().toISOString();
+  device.updatedAt = new Date().toISOString();
+  deviceCache.set(deviceId, device);
+
+  await query(
+    `UPDATE devices
+     SET last_status = ?, is_online = 1, last_online_at = UTC_TIMESTAMP(), updated_at = CURRENT_TIMESTAMP
+     WHERE id = ?`,
+    [JSON.stringify(updatedStatus), deviceId]
+  );
+
+  return { device, changedCommands };
+}
+
+/**
+ * Aplica en memoria y MySQL un cambio de conectividad recibido desde Tuya Pulsar (online/offline).
+ */
+export async function applyRealtimeOnlineState(deviceId, isOnline) {
+  if (!deviceId) return null;
+
+  let device = deviceCache.get(deviceId);
+  if (!device) {
+    device = await getDeviceById(deviceId, false);
+  }
+  if (!device) return null;
+
+  const wasOnline = Boolean(device.isOnline);
+  device.isOnline = Boolean(isOnline);
+  if (device.isOnline) {
+    device.lastOnlineAt = new Date().toISOString();
+  }
+  device.updatedAt = new Date().toISOString();
+  deviceCache.set(deviceId, device);
+
+  await query(
+    `UPDATE devices
+     SET is_online = ?, last_online_at = IF(? = 1, UTC_TIMESTAMP(), last_online_at), updated_at = CURRENT_TIMESTAMP
+     WHERE id = ?`,
+    [device.isOnline ? 1 : 0, device.isOnline ? 1 : 0, deviceId]
+  );
+
+  return {
+    device,
+    wentOffline: wasOnline && !device.isOnline,
+  };
 }
 
 /**
@@ -987,11 +1062,14 @@ export async function clearDemoDevices() {
 
 export default {
   isTuyaConfigured,
+  getActiveCredentials,
   loadTuyaCredentials,
   getTuyaConfigForUI,
   saveTuyaCredentials,
   verifyTuyaConnection,
   upsertDeviceInCache,
+  applyRealtimeStatusPatch,
+  applyRealtimeOnlineState,
   getDevices,
   getDeviceById,
   getDeviceSpecification,

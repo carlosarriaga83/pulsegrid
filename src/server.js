@@ -3,11 +3,12 @@ import app from './app.js';
 import env from './config/env.js';
 import { testConnection, closePool } from './config/db.js';
 import tuyaService from './services/tuyaService.js';
+import tuyaPulsarService from './services/tuyaPulsarService.js';
 import mysaService from './services/mysaService.js';
 import automationEngine from './services/automationEngine.js';
 import emailService from './services/emailService.js';
 import telemetryService from './services/telemetryService.js';
-import { initSocket, closeSocket, emitDeviceUpdate } from './sockets/socketManager.js';
+import { initSocket, closeSocket, emitDeviceUpdate, emitDevicesSnapshot, emitTuyaError } from './sockets/socketManager.js';
 import logger from './utils/logger.js';
 
 const server = http.createServer(app);
@@ -42,7 +43,24 @@ async function bootstrap() {
   });
 
   if (tuyaService.isTuyaConfigured()) {
-    logger.info('Tuya Cloud API configurada');
+    logger.info('Tuya Cloud API configurada. Ejecutando sincronización inicial única + iniciando consumidor Pulsar...');
+    // Consulta REST inicial única al arrancar el servidor para poblar caché en memoria
+    tuyaService
+      .syncDevices()
+      .then((res) => {
+        emitTuyaError(null);
+        emitDevicesSnapshot(res.devices);
+        logger.info(`Sincronización inicial única de Tuya completada (${res.devices.length} dispositivos en caché)`);
+      })
+      .catch((err) => {
+        emitTuyaError(tuyaService.getLastSyncError() || { message: err.message, at: new Date().toISOString() });
+        logger.warn('Error en sincronización inicial de Tuya (Pulsar seguirá escuchando en tiempo real)', {
+          error: err.message,
+        });
+      });
+
+    // Suscripción en tiempo real vía Tuya Message Queue (Pulsar WebSocket)
+    tuyaPulsarService.start();
   } else {
     logger.warn('Tuya Cloud API pendiente de credenciales (Cuenta o .env)');
   }
@@ -75,6 +93,7 @@ async function shutdown(signal) {
 
   try {
     automationEngine.stopScheduler();
+    await tuyaPulsarService.stop();
     await mysaService.stopMysaRealtime();
     await closeSocket();
     await new Promise((resolve) => server.close(resolve));

@@ -1,6 +1,7 @@
 import authService from '../services/authService.js';
 import mysaService from '../services/mysaService.js';
 import tuyaService from '../services/tuyaService.js';
+import tuyaPulsarService from '../services/tuyaPulsarService.js';
 import { emitDevicesSnapshot } from '../sockets/socketManager.js';
 
 function resolveBaseUrl(req) {
@@ -157,6 +158,9 @@ export async function getTuyaConfig(_req, res, next) {
 export async function saveTuyaConfig(req, res, next) {
   try {
     const data = await tuyaService.saveTuyaCredentials(req.body || {});
+    if (tuyaService.isTuyaConfigured()) {
+      tuyaPulsarService.restart().catch(() => {});
+    }
     res.json({ ok: true, data });
   } catch (err) {
     next(err);

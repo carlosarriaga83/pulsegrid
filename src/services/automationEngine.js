@@ -697,7 +697,51 @@ export async function getAutomationLogs(automationId, limit = 25) {
 }
 
 /**
- * Inicia los jobs de node-cron: evaluación de reglas, polling Tuya y limpieza de logs.
+ * Evalúa inmediatamente solo las reglas activas que dependen de un dispositivo específico
+ * (invocado en tiempo real al recibir un evento de Tuya Pulsar o Mysa).
+ */
+export async function evaluateRulesForDevice(deviceId) {
+  if (!deviceId) return { evaluated: 0, triggered: 0 };
+
+  const rows = await query('SELECT * FROM automations WHERE is_enabled = 1 ORDER BY id ASC');
+  if (rows.length === 0) return { evaluated: 0, triggered: 0 };
+
+  const matchingRules = rows
+    .map(formatRuleRow)
+    .filter((rule) =>
+      (rule.conditions || []).some(
+        (c) => c.deviceId === deviceId || c.targetDeviceId === deviceId
+      )
+    );
+
+  if (matchingRules.length === 0) return { evaluated: 0, triggered: 0 };
+
+  const deviceList = await tuyaService.getDevices(false);
+  const deviceMap = new Map(deviceList.map((d) => [d.id, d]));
+
+  let weather = null;
+  try {
+    weather = await weatherService.getWeather(false);
+  } catch {
+    weather = null;
+  }
+
+  let triggered = 0;
+  for (const rule of matchingRules) {
+    try {
+      const res = await evaluateRule(rule, { deviceMap, weather, dryRun: false });
+      if (res.status === 'triggered' || res.status === 'partial_error') triggered += 1;
+    } catch (err) {
+      logger.error(`Error evaluando regla #${rule.id} tras evento de ${deviceId}`, err);
+    }
+  }
+
+  return { evaluated: matchingRules.length, triggered };
+}
+
+/**
+ * Inicia los jobs de node-cron: evaluación de reglas, telemetría desde caché, limpieza de logs
+ * y (opcionalmente, desactivado por defecto) fallback REST de Tuya cada 30 min.
  */
 export function startScheduler() {
   const expr = cron.validate(env.polling.automationCron) ? env.polling.automationCron : '*/1 * * * *';
@@ -713,32 +757,39 @@ export function startScheduler() {
     }
   });
 
-  // Polling periódico de Tuya Cloud y Mysa si hay credenciales configuradas
-  pollingTask = cron.schedule('*/1 * * * *', async () => {
-    if (!tuyaService.isTuyaConfigured() && !mysaService.isMysaConfigured()) return;
-    try {
-      const res = await tuyaService.syncDevices();
-      emitTuyaError(null);
-      if (res.changes?.length > 0) {
-        for (const ch of res.changes) {
-          emitDeviceUpdate(ch.device);
-          if (ch.statusChanged) {
-            telemetryService.recordDeviceSnapshot(ch.device).catch(() => {});
-          }
-          if (ch.wentOffline) {
-            emailService.sendDeviceOfflineAlert(ch.device).catch((err) => {
-              logger.warn(`Error enviando alerta offline para ${ch.device.id}`, { error: err.message });
-            });
+  // Fallback REST opcional (desactivado por defecto: ENABLE_TUYA_FALLBACK_POLLING=false)
+  if (env.tuya.fallbackPollingEnabled) {
+    const mins = Math.max(5, Math.min(59, Number(env.tuya.fallbackPollingMinutes) || 30));
+    const fallbackExpr = `*/${mins} * * * *`;
+    pollingTask = cron.schedule(fallbackExpr, async () => {
+      if (!tuyaService.isTuyaConfigured() && !mysaService.isMysaConfigured()) return;
+      try {
+        const res = await tuyaService.syncDevices();
+        emitTuyaError(null);
+        if (res.changes?.length > 0) {
+          for (const ch of res.changes) {
+            emitDeviceUpdate(ch.device);
+            if (ch.statusChanged) {
+              telemetryService.recordDeviceSnapshot(ch.device).catch(() => {});
+            }
+            if (ch.wentOffline) {
+              emailService.sendDeviceOfflineAlert(ch.device).catch((err) => {
+                logger.warn(`Error enviando alerta offline para ${ch.device.id}`, { error: err.message });
+              });
+            }
           }
         }
+      } catch (err) {
+        emitTuyaError(tuyaService.getLastSyncError() || { message: err.message, at: new Date().toISOString() });
+        logger.warn('Error en fallback REST de Tuya', { error: err.message });
       }
-    } catch (err) {
-      emitTuyaError(tuyaService.getLastSyncError() || { message: err.message, at: new Date().toISOString() });
-      logger.warn('Error en polling periódico de Tuya', { error: err.message });
-    }
-  });
+    });
+    logger.info(`Fallback REST de Tuya HABILITADO cada ${mins} min (ENABLE_TUYA_FALLBACK_POLLING=true)`);
+  } else {
+    logger.info('Polling REST continuo de Tuya DESACTIVADO (modo Pulsar en tiempo real activo)');
+  }
 
-  // Captura periódica de telemetría cada 5 minutos para series continuas
+  // Captura periódica de telemetría cada 5 minutos usando SOLO caché en memoria + clima Open-Meteo
   telemetryTask = cron.schedule('*/5 * * * *', async () => {
     try {
       await telemetryService.captureAllDevicesTelemetry();
@@ -789,6 +840,7 @@ export default {
   getAutomationLogs,
   evaluateRule,
   evaluateAllRules,
+  evaluateRulesForDevice,
   startScheduler,
   stopScheduler,
 };

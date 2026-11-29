@@ -88,9 +88,14 @@ export const env = {
 
   tuya: {
     baseUrl: process.env.TUYA_BASE_URL || 'https://openapi.tuyaus.com',
-    accessKey: process.env.TUYA_ACCESS_KEY || '',
-    secretKey: process.env.TUYA_SECRET_KEY || '',
+    accessKey: process.env.TUYA_ACCESS_ID || process.env.TUYA_ACCESS_KEY || '',
+    secretKey: process.env.TUYA_ACCESS_SECRET || process.env.TUYA_SECRET_KEY || '',
     userUid: process.env.TUYA_USER_UID || '',
+    pulsarEnabled: toBool(process.env.ENABLE_TUYA_PULSAR, true),
+    pulsarUrl: process.env.TUYA_PULSAR_URL || process.env.TUYA_MQ_URL || '',
+    pulsarEnv: (process.env.TUYA_PULSAR_ENV || 'prod').toLowerCase(),
+    fallbackPollingEnabled: toBool(process.env.ENABLE_TUYA_FALLBACK_POLLING, false),
+    fallbackPollingMinutes: toInt(process.env.TUYA_FALLBACK_POLLING_MINUTES, 30),
   },
 
   mysa: {
